@@ -78,6 +78,7 @@ def init_db():
         ("first_name", "TEXT DEFAULT NULL"),
         ("username", "TEXT DEFAULT NULL"),
         ("registered_at", "TEXT DEFAULT NULL"),
+        ("source", "TEXT DEFAULT NULL"),
     ]:
         try:
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
@@ -286,7 +287,7 @@ _ALLOWED_USER_COLS = {
     "timezone", "reminder_time", "reminder_enabled", "reminder_before",
     "reminder_minutes", "pending_task_json", "last_active", "ical_token",
     "last_reengagement", "reengagement_count", "reengagement_off",
-    "first_name", "username", "registered_at",
+    "first_name", "username", "registered_at", "source",
 }
 
 
@@ -306,6 +307,33 @@ def save_user(chat_id, **kwargs):
         c.execute(f"UPDATE users SET {key} = ? WHERE chat_id = ?", (val, chat_id))
     conn.commit()
     conn.close()
+
+
+def set_user_source(chat_id: int, source: str) -> None:
+    """Record where a user came from (first touch only — never overwrites)."""
+    conn = sqlite3.connect("users.db")
+    conn.execute(
+        "UPDATE users SET source = ? WHERE chat_id = ? AND source IS NULL",
+        (source, chat_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_source_breakdown(since: str) -> list[tuple[str, int]]:
+    """New users registered since `since`, grouped by acquisition source.
+
+    Users who joined before source tracking existed show up as 'unknown'.
+    """
+    conn = sqlite3.connect("users.db")
+    rows = conn.execute(
+        "SELECT COALESCE(source, 'unknown') AS src, COUNT(*) FROM users "
+        "WHERE lang IS NOT NULL AND registered_at >= ? "
+        "GROUP BY src ORDER BY COUNT(*) DESC, src",
+        (since,),
+    ).fetchall()
+    conn.close()
+    return [(r[0], r[1]) for r in rows]
 
 
 # ─── Reminder dedup ───────────────────────────────────────────────────────────

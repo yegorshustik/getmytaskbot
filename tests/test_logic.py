@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from bot import (
     _progress_bar,
+    parse_start_source,
     _task_matches_goal,
     is_goal_rename_intent,
     format_date,
@@ -220,3 +221,24 @@ class TestIsGoalRenameIntent:
 
     def test_partial_word_no_match(self):
         assert is_goal_rename_intent("цель достигнута", "ru") is False
+
+
+class TestParseStartSource:
+    def test_no_args_is_direct(self):
+        assert parse_start_source([]) == "direct"
+        assert parse_start_source(None) == "direct"
+
+    def test_landing_payload(self):
+        assert parse_start_source(["landing_hero"]) == "landing_hero"
+
+    def test_lowercased(self):
+        assert parse_start_source(["Reddit-Post"]) == "reddit-post"
+
+    def test_junk_stripped(self):
+        assert parse_start_source(["ads<script>"]) == "adsscript"
+
+    def test_only_junk_is_direct(self):
+        assert parse_start_source(["!!!"]) == "direct"
+
+    def test_truncated_to_64(self):
+        assert len(parse_start_source(["a" * 100])) == 64

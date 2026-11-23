@@ -49,6 +49,7 @@ from db import (
     create_checklist, get_checklist, list_checklists,
     toggle_checklist_item, add_checklist_items,
     delete_checklist_item, delete_checklist,
+    set_user_source, get_source_breakdown,
 )
 
 
@@ -1784,9 +1785,27 @@ def _save_user_profile(update: Update):
         save_user(tg_user.id, **kwargs)
 
 
+_START_SOURCE_RE = re.compile(r"[^a-z0-9_-]")
+
+
+def parse_start_source(args) -> str:
+    """Turn the /start deep-link payload (t.me/bot?start=XYZ) into a source tag.
+
+    Telegram allows [A-Za-z0-9_-], up to 64 chars. Anything else is stripped;
+    no payload means the user opened the bot directly.
+    """
+    if not args:
+        return "direct"
+    tag = _START_SOURCE_RE.sub("", str(args[0]).lower())[:64]
+    return tag or "direct"
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
+    is_new = get_user(chat_id) is None
     save_user(chat_id)
+    if is_new:
+        set_user_source(chat_id, parse_start_source(context.args))
     _save_user_profile(update)
     user = get_user(chat_id)
     if user and user["lang"]:
@@ -3199,12 +3218,14 @@ def get_stats_data(days=7):
     ).fetchall()
     reminders_off_ids = [row[0] for row in reminders_off]
     conn.close()
+    sources = get_source_breakdown(since)
     return dict(total_users=total_users, cal_users=cal_users, dau=dau,
                 active=active, new_users=new_users, tasks_total=tasks_total,
                 voice_total=voice_total, text_total=text_total,
                 cal_connects=cal_connects, chart_data=chart_data,
                 use_monthly=use_monthly, days=days,
                 reminders_off_ids=reminders_off_ids,
+                sources=sources,
                 all_users=all_users)
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3244,6 +3265,11 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_lines.append(f"{flags} {display} — {date_str}")
     users_block = "\n".join(user_lines) if user_lines else "нет"
 
+    sources_30 = s30.get("sources", [])
+    sources_block = "\n".join(
+        f"• `{src}`: *{cnt}*" for src, cnt in sources_30
+    ) if sources_30 else "• нет"
+
     text = (
         "📊 *Статистика Get My Task*\n\n"
         f"👥 Всего пользователей: *{s7['total_users']}*\n"
@@ -3256,6 +3282,8 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"*Новые пользователи:*\n"
         f"• За 7 дней: *{s7['new_users']}*\n"
         f"• За 30 дней: *{s30['new_users']}*\n\n"
+        f"*Источники новых (30 дней):*\n"
+        f"{sources_block}\n\n"
         f"*Задачи созданы:*\n"
         f"• Сегодня: *{s1['tasks_total']}*\n"
         f"• За 7 дней: *{s7['tasks_total']}*\n\n"
@@ -4368,6 +4396,16 @@ async def stats_page(request):
         '<div class="no-data">Нет данных за этот период</div>'
     )
 
+    source_rows = "".join(
+        f'<tr><td>{_html.escape(src)}</td><td class="num">{cnt}</td></tr>'
+        for src, cnt in s["sources"]
+    )
+    sources_block = (
+        f'<table class="src-table">{source_rows}</table>'
+        if source_rows else
+        '<div class="no-data">Нет новых пользователей за этот период</div>'
+    )
+
     html = f"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -4536,6 +4574,9 @@ async def stats_page(request):
       font-size: 0.9rem;
       padding: 48px 0;
     }}
+    .src-table {{ width: 100%; border-collapse: collapse; font-size: 0.95rem; }}
+    .src-table td {{ padding: 8px 4px; border-bottom: 1px solid #21262d; }}
+    .src-table td.num {{ text-align: right; font-weight: 600; }}
   </style>
 </head>
 <body>
@@ -4596,6 +4637,11 @@ async def stats_page(request):
   <div class="chart-box">
     <div class="chart-title">{chart_heading}</div>
     {chart_block}
+  </div>
+
+  <div class="chart-box">
+    <div class="chart-title">Откуда пришли новые пользователи</div>
+    {sources_block}
   </div>
 
 </div>
