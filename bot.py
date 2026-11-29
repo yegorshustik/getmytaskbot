@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dotenv import load_dotenv
 from groq import Groq
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove, KeyboardButton, BotCommand
-from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, TypeHandler, filters, ContextTypes
 from google_auth_oauthlib.flow import Flow
 try:
     from googleapiclient.errors import HttpError
@@ -50,6 +50,8 @@ from db import (
     toggle_checklist_item, add_checklist_items,
     delete_checklist_item, delete_checklist,
     set_user_source, get_source_breakdown,
+    is_onboarded, record_activity, count_active_users, active_users_by_period,
+    get_new_user_funnel, get_usage_totals,
 )
 
 
@@ -1808,7 +1810,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_user_source(chat_id, parse_start_source(context.args))
     _save_user_profile(update)
     user = get_user(chat_id)
-    if user and user["lang"]:
+    if user and is_onboarded(chat_id):
         lang = user["lang"]
         await update.message.reply_text(
             get_menu_hint(lang),
@@ -2185,9 +2187,8 @@ async def send_archive_page(query, chat_id: int, lang: str, page: int = 0):
 
 async def _cb_lang(query, context, data: str, chat_id: int, lang: str):
     new_lang = data.split("_")[1]
-    prev_user = get_user(chat_id)
-    is_first_time = not (prev_user and prev_user.get("lang"))
-    save_user(chat_id, lang=new_lang)
+    is_first_time = not is_onboarded(chat_id)
+    save_user(chat_id, lang=new_lang, onboarded=1)
     if is_first_time:
         log_event(chat_id, "new_user")
     await query.edit_message_reply_markup(reply_markup=None)
@@ -3168,149 +3169,101 @@ async def timezone_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = user["lang"] if user else "ru"
     await show_timezone_menu(update.message, chat_id, lang)
 
-def get_stats_data(days=7):
-    conn = sqlite3.connect("users.db")
-    now = datetime.utcnow()
+# ─── Usage analytics ─────────────────────────────────────────────────────────
+# "Today" and day boundaries are Kyiv calendar days. The bot owner is left out
+# of every number so testing doesn't inflate them.
+
+STATS_TZ = ZoneInfo("Europe/Kyiv")
+
+
+def stats_period_start(now_local: datetime, days: int) -> datetime:
+    """Local midnight opening a `days`-long window that ends today.
+
+    days=1 → today 00:00, days=7 → 00:00 six days ago, days=0 → all time.
+    """
     if days == 0:
-        since = "2000-01-01 00:00:00"
-    else:
-        since = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    day_ago = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    total_users = conn.execute("SELECT COUNT(*) FROM users WHERE lang IS NOT NULL").fetchone()[0]
-    cal_users   = conn.execute("SELECT COUNT(*) FROM users WHERE calendar_connected=1").fetchone()[0]
-    dau         = conn.execute("SELECT COUNT(DISTINCT chat_id) FROM events WHERE created_at >= ?", (day_ago,)).fetchone()[0]
-    active      = conn.execute("SELECT COUNT(DISTINCT chat_id) FROM events WHERE created_at >= ?", (since,)).fetchone()[0]
-    # "new users" = users whose first activity falls in this period (last_active used as proxy)
-    new_users   = conn.execute(
-        "SELECT COUNT(*) FROM users WHERE lang IS NOT NULL AND registered_at >= ?", (since,)
-    ).fetchone()[0]
-    tasks_total = conn.execute("SELECT COUNT(*) FROM tasks WHERE created_at >= ?", (since,)).fetchone()[0]
-    voice_total = conn.execute("SELECT COUNT(*) FROM events WHERE event_type='voice_task' AND created_at >= ?", (since,)).fetchone()[0]
-    text_total  = conn.execute("SELECT COUNT(*) FROM events WHERE event_type='text_task' AND created_at >= ?", (since,)).fetchone()[0]
-    cal_connects= conn.execute("SELECT COUNT(*) FROM events WHERE event_type='calendar_connected' AND created_at >= ?", (since,)).fetchone()[0]
-    # All users list — sorted by last activity (most recent first)
-    all_users   = conn.execute(
-        "SELECT chat_id, lang, calendar_connected, last_active, first_name, username, registered_at, reminder_enabled FROM users "
-        "WHERE lang IS NOT NULL ORDER BY last_active DESC NULLS LAST"
-    ).fetchall()
-    # Chart data
+        return datetime(2000, 1, 1, tzinfo=now_local.tzinfo)
+    start = now_local - timedelta(days=days - 1)
+    return start.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def pct(part: int, whole: int) -> str:
+    """'12 (34%)' — share of a funnel step, safe for whole=0."""
+    return f"{part} ({round(part * 100 / whole)}%)" if whole else f"{part}"
+
+
+async def track_activity(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Count any user action (message, voice, button) as activity for today."""
+    user = update.effective_user
+    if not user or user.is_bot:
+        return
+    try:
+        record_activity(user.id, datetime.now(STATS_TZ).date().isoformat())
+    except Exception as e:
+        logger.warning(f"track_activity failed: {e}")
+
+
+def get_stats_data(days=7):
+    now_local = datetime.now(STATS_TZ)
+    start = stats_period_start(now_local, days)
+    since_utc = start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S")
+    since_day = start.date().isoformat()
+    owner = BOT_OWNER_ID
     use_monthly = (days == 0 or days >= 90)
+
+    by_period = active_users_by_period(since_day, use_monthly, owner)
     if use_monthly:
-        rows = conn.execute(
-            "SELECT strftime('%Y-%m', created_at) as mo, COUNT(DISTINCT chat_id) "
-            "FROM events WHERE created_at >= ? GROUP BY mo ORDER BY mo",
-            (since,)
-        ).fetchall()
-        chart_data = list(rows)
+        chart_data = sorted(by_period.items())
     else:
         chart_data = []
         for i in range(days - 1, -1, -1):
-            d_start = (now - timedelta(days=i+1)).strftime("%Y-%m-%d %H:%M:%S")
-            d_end   = (now - timedelta(days=i)).strftime("%Y-%m-%d %H:%M:%S")
-            cnt = conn.execute(
-                "SELECT COUNT(DISTINCT chat_id) FROM events WHERE created_at >= ? AND created_at < ?",
-                (d_start, d_end)
-            ).fetchone()[0]
-            label = (now - timedelta(days=i)).strftime("%d.%m")
-            chart_data.append((label, cnt))
-    reminders_off = conn.execute(
-        "SELECT chat_id FROM users WHERE reminder_enabled=0 AND lang IS NOT NULL"
-    ).fetchall()
-    reminders_off_ids = [row[0] for row in reminders_off]
-    conn.close()
-    sources = get_source_breakdown(since)
-    return dict(total_users=total_users, cal_users=cal_users, dau=dau,
-                active=active, new_users=new_users, tasks_total=tasks_total,
-                voice_total=voice_total, text_total=text_total,
-                cal_connects=cal_connects, chart_data=chart_data,
-                use_monthly=use_monthly, days=days,
-                reminders_off_ids=reminders_off_ids,
-                sources=sources,
-                all_users=all_users)
+            d = (now_local - timedelta(days=i)).date()
+            chart_data.append((d.strftime("%d.%m"), by_period.get(d.isoformat(), 0)))
+
+    funnel = get_new_user_funnel(since_utc, owner)
+    return dict(
+        **get_usage_totals(since_utc, owner),
+        dau=count_active_users(now_local.date().isoformat(), owner),
+        active=count_active_users(since_day, owner),
+        new_users=funnel["new"],
+        activated=funnel["activated"],
+        returned=funnel["returned"],
+        sources=get_source_breakdown(since_utc, owner),
+        chart_data=chart_data,
+        use_monthly=use_monthly,
+        days=days,
+    )
+
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if chat_id != BOT_OWNER_ID:
         return
-    s1  = get_stats_data(days=1)
-    s7  = get_stats_data(days=7)
+    s1 = get_stats_data(days=1)
+    s7 = get_stats_data(days=7)
     s30 = get_stats_data(days=30)
 
-    # ── Reminders off count (shown inline in summary) ────────────────────────
-    off_count = len(s7.get("reminders_off_ids", []))
-
-    # ── Users list ────────────────────────────────────────────────────────────
-    all_users = s7.get("all_users", [])
-    user_lines = []
-    for uid, lang, cal, last_active, first_name, username, registered_at, reminder_enabled in all_users:
-        # Always show last_active so date matches sort order
-        if last_active:
-            try:
-                _d = datetime.fromisoformat(last_active[:10])
-                date_str = _d.strftime("%-d %b %Y")   # e.g. "22 Apr 2026"
-            except Exception:
-                date_str = last_active[:10]
-        else:
-            date_str = "—"
-        # ASCII flags: G=Google Calendar, M=Muted notifications
-        cal_flag   = "G" if cal else "."
-        notif_flag = "M" if reminder_enabled == 0 else "."
-        flags = f"[{cal_flag}{notif_flag}]"
-        if username:
-            display = f"@{_html.escape(username)}"
-        elif first_name:
-            display = _html.escape(first_name)
-        else:
-            display = str(uid)
-        user_lines.append(f"{flags} {display} — {date_str}")
-    users_block = "\n".join(user_lines) if user_lines else "нет"
-
-    sources_30 = s30.get("sources", [])
-    sources_block = "\n".join(
-        f"• `{src}`: *{cnt}*" for src, cnt in sources_30
-    ) if sources_30 else "• нет"
-
+    sources = "\n".join(f"• `{src}`: *{cnt}*" for src, cnt in s30["sources"]) or "• —"
     text = (
-        "📊 *Статистика Get My Task*\n\n"
-        f"👥 Всего пользователей: *{s7['total_users']}*\n"
-        f"📅 С Google Calendar: *{s7['cal_users']}*\n"
-        f"🔕 Отключили уведомления: *{off_count}*\n\n"
-        f"*Активность:*\n"
-        f"• DAU (сегодня): *{s1['dau']}*\n"
-        f"• WAU (7 дней): *{s7['active']}*\n"
-        f"• MAU (30 дней): *{s30['active']}*\n\n"
-        f"*Новые пользователи:*\n"
-        f"• За 7 дней: *{s7['new_users']}*\n"
-        f"• За 30 дней: *{s30['new_users']}*\n\n"
-        f"*Источники новых (30 дней):*\n"
-        f"{sources_block}\n\n"
-        f"*Задачи созданы:*\n"
+        "📊 *Get My Task*\n\n"
+        "*Пользуются ботом* (любое действие)\n"
+        f"• Сегодня: *{s1['dau']}*\n"
+        f"• За 7 дней: *{s7['active']}*\n"
+        f"• За 30 дней: *{s30['active']}*\n\n"
+        f"*Новые за 30 дней: {s30['new_users']}*\n"
+        f"• Создали задачу: *{pct(s30['activated'], s30['new_users'])}*\n"
+        f"• Вернулись в другой день: *{pct(s30['returned'], s30['new_users'])}*\n"
+        f"• Новые за 7 дней: *{s7['new_users']}*\n\n"
+        "*Откуда пришли (30 дней)*\n"
+        f"{sources}\n\n"
+        "*Задачи*\n"
         f"• Сегодня: *{s1['tasks_total']}*\n"
         f"• За 7 дней: *{s7['tasks_total']}*\n\n"
-        f"*Голосовые:*\n"
-        f"• Сегодня: *{s1['voice_total']}*\n"
-        f"• За 7 дней: *{s7['voice_total']}*"
+        f"Всего нажали /start: {s30['total_users']} · с Google Calendar: {s30['cal_users']}\n"
+        "_Дни по Киеву, без учёта владельца бота_"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
 
-    # Send users list as separate HTML message (HTML mode safe with underscores in usernames)
-    header = f"👥 <b>Все пользователи ({len(all_users)})</b>\n[G.] = Google Calendar   [.M] = уведомления выкл\n\n"
-    pre_open, pre_close = "<pre>", "</pre>"
-    # Wrap block in <pre> for monospace; split at 4000 chars
-    full = header + pre_open + users_block + pre_close
-    if len(full) <= 4000:
-        await update.message.reply_text(full, parse_mode="HTML")
-    else:
-        await update.message.reply_text(header, parse_mode="HTML")
-        lines = users_block.split("\n")
-        chunk: list[str] = []
-        for line in lines:
-            chunk.append(line)
-            if sum(len(l) + 1 for l in chunk) > 3800:
-                await update.message.reply_text(pre_open + "\n".join(chunk[:-1]) + pre_close, parse_mode="HTML")
-                chunk = [line]
-        if chunk:
-            await update.message.reply_text(pre_open + "\n".join(chunk) + pre_close, parse_mode="HTML")
 
 # ─── Goals ────────────────────────────────────────────────────────────────────
 
@@ -4586,7 +4539,7 @@ async def stats_page(request):
     <span class="hdr-icon">📊</span>
     <h1>Get My Task — Analytics</h1>
   </div>
-  <p class="sub">Live data · UTC · Auto-refresh on open</p>
+  <p class="sub">Дни по Киеву · без учёта владельца бота</p>
 
   <div class="tabs-wrap">{tabs_html}</div>
 
@@ -4594,7 +4547,7 @@ async def stats_page(request):
   <div class="grid">
     <div class="card c-blue">
       <div class="val">{s['total_users']}</div>
-      <div class="lbl">Пользователей всего</div>
+      <div class="lbl">Нажали /start (всего)</div>
     </div>
     <div class="card c-teal">
       <div class="val">{s['cal_users']}</div>
@@ -4602,7 +4555,7 @@ async def stats_page(request):
     </div>
     <div class="card c-green">
       <div class="val">{s['dau']}</div>
-      <div class="lbl">Активных сегодня (DAU)</div>
+      <div class="lbl">Пользовались сегодня</div>
     </div>
   </div>
 
@@ -4610,11 +4563,19 @@ async def stats_page(request):
   <div class="grid">
     <div class="card c-blue">
       <div class="val">{s['active']}</div>
-      <div class="lbl">Уникальных активных</div>
+      <div class="lbl">Пользовались ботом</div>
     </div>
     <div class="card c-green">
       <div class="val">{s['new_users']}</div>
       <div class="lbl">Новых пользователей</div>
+    </div>
+    <div class="card c-green">
+      <div class="val">{pct(s['activated'], s['new_users'])}</div>
+      <div class="lbl">Новых создали задачу</div>
+    </div>
+    <div class="card c-blue">
+      <div class="val">{pct(s['returned'], s['new_users'])}</div>
+      <div class="lbl">Новых вернулись в другой день</div>
     </div>
     <div class="card c-orange">
       <div class="val">{s['cal_connects']}</div>
@@ -5066,6 +5027,7 @@ async def main():
         else:
             logger.info(f"INCOMING non-message update: {update}")
     bot_app.add_handler(MessageHandler(filters.ALL, log_all), group=-1)
+    bot_app.add_handler(TypeHandler(Update, track_activity), group=-2)
     async def error_handler(update, context):
         global _ux_error_count, _ux_error_window_start
         logger.error(f"Update {update} caused error: {context.error}", exc_info=context.error)

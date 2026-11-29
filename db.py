@@ -84,6 +84,14 @@ def init_db():
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
         except sqlite3.OperationalError:
             pass
+    # `lang` defaults to 'ru', so it can't tell whether a user actually went
+    # through the language picker. `onboarded` can. When the column is first
+    # added, everyone already in the table counts as onboarded.
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN onboarded INTEGER DEFAULT 0")
+        c.execute("UPDATE users SET onboarded = 1")
+    except sqlite3.OperationalError:
+        pass
     for col, definition in [
         ("description", "TEXT DEFAULT ''"),
         ("quadrant_name", "TEXT DEFAULT ''"),
@@ -160,6 +168,31 @@ def init_db():
             created_at TEXT DEFAULT (datetime('now'))
         )
     """)
+    # One row per user per local (Kyiv) day with any interaction — the basis
+    # for DAU/WAU/MAU. On first creation, backfill from what was logged before
+    # (task/voice/calendar events and created tasks), shifted to Kyiv time.
+    has_activity = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_activity'"
+    ).fetchone()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS daily_activity (
+            chat_id INTEGER,
+            day TEXT,
+            PRIMARY KEY (chat_id, day)
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_daily_activity_day ON daily_activity(day)")
+    if not has_activity:
+        c.execute("""
+            INSERT OR IGNORE INTO daily_activity (chat_id, day)
+            SELECT chat_id, date(created_at, '+2 hours') FROM events
+            WHERE chat_id IS NOT NULL AND created_at IS NOT NULL
+        """)
+        c.execute("""
+            INSERT OR IGNORE INTO daily_activity (chat_id, day)
+            SELECT chat_id, date(created_at, '+2 hours') FROM tasks
+            WHERE chat_id IS NOT NULL AND created_at IS NOT NULL
+        """)
     conn.commit()
     conn.close()
 
@@ -287,7 +320,7 @@ _ALLOWED_USER_COLS = {
     "timezone", "reminder_time", "reminder_enabled", "reminder_before",
     "reminder_minutes", "pending_task_json", "last_active", "ical_token",
     "last_reengagement", "reengagement_count", "reengagement_off",
-    "first_name", "username", "registered_at", "source",
+    "first_name", "username", "registered_at", "source", "onboarded",
 }
 
 
@@ -295,11 +328,13 @@ def save_user(chat_id, **kwargs):
     conn = sqlite3.connect("users.db")
     c = conn.cursor()
     c.execute("INSERT OR IGNORE INTO users (chat_id) VALUES (?)", (chat_id,))
-    # Set registered_at only on first insert (when it's NULL)
-    c.execute(
-        "UPDATE users SET registered_at = datetime('now') WHERE chat_id = ? AND registered_at IS NULL",
-        (chat_id,)
-    )
+    # Stamp registered_at only when the row was just created. Users who
+    # predate the column keep NULL instead of looking "new" on their next visit.
+    if c.rowcount == 1:
+        c.execute(
+            "UPDATE users SET registered_at = datetime('now') WHERE chat_id = ?",
+            (chat_id,)
+        )
     for key, val in kwargs.items():
         if key not in _ALLOWED_USER_COLS:
             logger.warning(f"save_user: ignoring unknown column '{key}'")
@@ -320,7 +355,7 @@ def set_user_source(chat_id: int, source: str) -> None:
     conn.close()
 
 
-def get_source_breakdown(since: str) -> list[tuple[str, int]]:
+def get_source_breakdown(since: str, exclude_id: int = 0) -> list[tuple[str, int]]:
     """New users registered since `since`, grouped by acquisition source.
 
     Users who joined before source tracking existed show up as 'unknown'.
@@ -328,12 +363,96 @@ def get_source_breakdown(since: str) -> list[tuple[str, int]]:
     conn = sqlite3.connect("users.db")
     rows = conn.execute(
         "SELECT COALESCE(source, 'unknown') AS src, COUNT(*) FROM users "
-        "WHERE lang IS NOT NULL AND registered_at >= ? "
+        "WHERE registered_at >= ? AND chat_id != ? "
         "GROUP BY src ORDER BY COUNT(*) DESC, src",
-        (since,),
+        (since, exclude_id),
     ).fetchall()
     conn.close()
     return [(r[0], r[1]) for r in rows]
+
+
+def is_onboarded(chat_id: int) -> bool:
+    """True once the user has picked a language (finished first /start)."""
+    conn = sqlite3.connect("users.db")
+    row = conn.execute("SELECT onboarded FROM users WHERE chat_id = ?", (chat_id,)).fetchone()
+    conn.close()
+    return bool(row and row[0])
+
+
+def record_activity(chat_id: int, day: str) -> None:
+    """Mark the user active on `day` (YYYY-MM-DD, local). Idempotent per day."""
+    conn = sqlite3.connect("users.db")
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO daily_activity (chat_id, day) VALUES (?, ?)",
+        (chat_id, day),
+    )
+    if cur.rowcount == 1:
+        conn.execute("UPDATE users SET last_active=datetime('now') WHERE chat_id=?", (chat_id,))
+    conn.commit()
+    conn.close()
+
+
+def count_active_users(since_day: str, exclude_id: int = 0) -> int:
+    """Distinct users with any interaction on or after `since_day`."""
+    conn = sqlite3.connect("users.db")
+    n = conn.execute(
+        "SELECT COUNT(DISTINCT chat_id) FROM daily_activity WHERE day >= ? AND chat_id != ?",
+        (since_day, exclude_id),
+    ).fetchone()[0]
+    conn.close()
+    return n
+
+
+def active_users_by_period(since_day: str, monthly: bool, exclude_id: int = 0) -> dict[str, int]:
+    """Distinct active users per day (YYYY-MM-DD) or per month (YYYY-MM)."""
+    bucket = "substr(day, 1, 7)" if monthly else "day"
+    conn = sqlite3.connect("users.db")
+    rows = conn.execute(
+        f"SELECT {bucket} AS b, COUNT(DISTINCT chat_id) FROM daily_activity "
+        "WHERE day >= ? AND chat_id != ? GROUP BY b ORDER BY b",
+        (since_day, exclude_id),
+    ).fetchall()
+    conn.close()
+    return {r[0]: r[1] for r in rows}
+
+
+def get_new_user_funnel(since_utc: str, exclude_id: int = 0) -> dict[str, int]:
+    """Users registered since `since_utc` and how far they got.
+
+    new       — pressed /start in the period
+    activated — created at least one task
+    returned  — were active on two or more different days
+    """
+    conn = sqlite3.connect("users.db")
+    base = "FROM users WHERE registered_at >= ? AND chat_id != ?"
+    args = (since_utc, exclude_id)
+    new = conn.execute(f"SELECT COUNT(*) {base}", args).fetchone()[0]
+    activated = conn.execute(
+        f"SELECT COUNT(*) {base} AND chat_id IN (SELECT DISTINCT chat_id FROM tasks)", args
+    ).fetchone()[0]
+    returned = conn.execute(
+        f"SELECT COUNT(*) {base} AND chat_id IN ("
+        "SELECT chat_id FROM daily_activity GROUP BY chat_id HAVING COUNT(DISTINCT day) >= 2)",
+        args,
+    ).fetchone()[0]
+    conn.close()
+    return {"new": new, "activated": activated, "returned": returned}
+
+
+def get_usage_totals(since_utc: str, exclude_id: int = 0) -> dict[str, int]:
+    """All-time user counts plus task/event counts since `since_utc`."""
+    conn = sqlite3.connect("users.db")
+    q = lambda sql, *a: conn.execute(sql, a).fetchone()[0]
+    totals = {
+        "total_users": q("SELECT COUNT(*) FROM users WHERE chat_id != ?", exclude_id),
+        "cal_users": q("SELECT COUNT(*) FROM users WHERE calendar_connected=1 AND chat_id != ?", exclude_id),
+        "tasks_total": q("SELECT COUNT(*) FROM tasks WHERE created_at >= ? AND chat_id != ?", since_utc, exclude_id),
+        "voice_total": q("SELECT COUNT(*) FROM events WHERE event_type='voice_task' AND created_at >= ? AND chat_id != ?", since_utc, exclude_id),
+        "text_total": q("SELECT COUNT(*) FROM events WHERE event_type='text_task' AND created_at >= ? AND chat_id != ?", since_utc, exclude_id),
+        "cal_connects": q("SELECT COUNT(*) FROM events WHERE event_type='calendar_connected' AND created_at >= ? AND chat_id != ?", since_utc, exclude_id),
+    }
+    conn.close()
+    return totals
 
 
 # ─── Reminder dedup ───────────────────────────────────────────────────────────

@@ -12,6 +12,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from bot import (
     _progress_bar,
     parse_start_source,
+    stats_period_start,
+    pct,
     _task_matches_goal,
     is_goal_rename_intent,
     format_date,
@@ -242,3 +244,27 @@ class TestParseStartSource:
 
     def test_truncated_to_64(self):
         assert len(parse_start_source(["a" * 100])) == 64
+
+
+class TestStatsPeriodStart:
+    KYIV = ZoneInfo("Europe/Kyiv")
+
+    def test_today_is_local_midnight(self):
+        now = datetime(2026, 11, 29, 1, 30, tzinfo=self.KYIV)
+        assert stats_period_start(now, 1) == datetime(2026, 11, 29, tzinfo=self.KYIV)
+
+    def test_seven_days_includes_today(self):
+        now = datetime(2026, 11, 29, 23, 0, tzinfo=self.KYIV)
+        assert stats_period_start(now, 7) == datetime(2026, 11, 23, tzinfo=self.KYIV)
+
+    def test_all_time(self):
+        now = datetime(2026, 11, 29, tzinfo=self.KYIV)
+        assert stats_period_start(now, 0).year == 2000
+
+
+class TestPct:
+    def test_share(self):
+        assert pct(1, 4) == "1 (25%)"
+
+    def test_zero_whole(self):
+        assert pct(0, 0) == "0"

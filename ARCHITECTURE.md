@@ -44,7 +44,8 @@ bot.py            ← всё вышеперечисленное + telegram + gro
 | Группа | Функции |
 |--------|---------|
 | Схема | `init_db()` |
-| Пользователи | `get_user`, `save_user`, `log_event`, `set_user_source`, `get_source_breakdown` |
+| Пользователи | `get_user`, `save_user`, `log_event`, `set_user_source`, `is_onboarded` |
+| Аналитика | `record_activity`, `count_active_users`, `active_users_by_period`, `get_new_user_funnel`, `get_usage_totals`, `get_source_breakdown` |
 | Задачи | `save_task_to_db`, `link_task_to_goal`, `get_active_task_count` |
 | Повторяющиеся | `save_recurring_task_to_db` |
 | Цели | `save_goal_to_db`, `get_active_goals`, `delete_goal_from_db`, `get_goal_progress` |
@@ -52,7 +53,7 @@ bot.py            ← всё вышеперечисленное + telegram + gro
 | OAuth | `save_oauth_state`, `pop_oauth_state` |
 
 **Поля таблицы `users` (актуально на апрель 2026):**
-`chat_id`, `lang`, `calendar_token`, `first_task_done`, `calendar_connected`, `timezone`, `reminder_time`, `reminder_enabled`, `reminder_before`, `reminder_minutes`, `pending_task_json`, `last_active`, `ical_token`, `last_reengagement`, `reengagement_count`, `first_name`, `username`, `registered_at`, `source`
+`chat_id`, `lang`, `calendar_token`, `first_task_done`, `calendar_connected`, `timezone`, `reminder_time`, `reminder_enabled`, `reminder_before`, `reminder_minutes`, `pending_task_json`, `last_active`, `ical_token`, `last_reengagement`, `reengagement_count`, `first_name`, `username`, `registered_at`, `source`, `onboarded`
 
 `registered_at` — проставляется автоматически в `save_user()` при первом INSERT (если NULL). Используется для подсчёта реально новых пользователей в `/admin`.
 
