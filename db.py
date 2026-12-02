@@ -79,6 +79,7 @@ def init_db():
         ("username", "TEXT DEFAULT NULL"),
         ("registered_at", "TEXT DEFAULT NULL"),
         ("source", "TEXT DEFAULT NULL"),
+        ("first_task_nudged", "INTEGER DEFAULT 0"),
     ]:
         try:
             c.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
@@ -321,6 +322,7 @@ _ALLOWED_USER_COLS = {
     "reminder_minutes", "pending_task_json", "last_active", "ical_token",
     "last_reengagement", "reengagement_count", "reengagement_off",
     "first_name", "username", "registered_at", "source", "onboarded",
+    "first_task_nudged",
 }
 
 
@@ -377,6 +379,26 @@ def is_onboarded(chat_id: int) -> bool:
     row = conn.execute("SELECT onboarded FROM users WHERE chat_id = ?", (chat_id,)).fetchone()
     conn.close()
     return bool(row and row[0])
+
+
+def get_first_task_nudge_candidates(min_age_hours: int = 20, max_age_hours: int = 72) -> list[tuple]:
+    """Onboarded users who registered 20–72h ago and still have no tasks.
+
+    Each gets at most one nudge (`first_task_nudged`). The upper bound keeps
+    long-gone users out, so the first run after deploy doesn't message
+    everyone who ever skipped their first task.
+    """
+    conn = sqlite3.connect("users.db")
+    rows = conn.execute(
+        "SELECT chat_id, lang, timezone FROM users "
+        "WHERE onboarded = 1 AND COALESCE(first_task_nudged, 0) = 0 "
+        "AND COALESCE(reengagement_off, 0) = 0 "
+        "AND registered_at <= datetime('now', ?) AND registered_at >= datetime('now', ?) "
+        "AND chat_id NOT IN (SELECT DISTINCT chat_id FROM tasks)",
+        (f"-{min_age_hours} hours", f"-{max_age_hours} hours"),
+    ).fetchall()
+    conn.close()
+    return rows
 
 
 def record_activity(chat_id: int, day: str) -> None:

@@ -51,7 +51,7 @@ from db import (
     delete_checklist_item, delete_checklist,
     set_user_source, get_source_breakdown,
     is_onboarded, record_activity, count_active_users, active_users_by_period,
-    get_new_user_funnel, get_usage_totals,
+    get_new_user_funnel, get_usage_totals, get_first_task_nudge_candidates,
 )
 
 
@@ -1057,6 +1057,48 @@ async def send_weekly_digest():
         except Exception as e:
             logger.error(f"Weekly digest error for {chat_id}: {e}")
 
+# ─── First-task onboarding ────────────────────────────────────────────────────
+# Most new users pick a language and leave without creating a task. They get a
+# one-tap example after onboarding and, if still no task ~a day later, a single
+# nudge with the same button. Sent only during local daytime.
+
+_FIRST_TASK_NUDGE_HOURS = range(10, 21)   # 10:00–20:59 in the user's timezone
+
+
+def try_example_markup(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(TEXTS[lang]["btn_try_example"], callback_data="try_example")
+    ]])
+
+
+def is_nudge_hour(tz_name: str | None, now_utc: datetime) -> bool:
+    """True when it's daytime for the user, so a nudge doesn't wake them up."""
+    try:
+        tz = ZoneInfo(tz_name or "Europe/Moscow")
+    except (ZoneInfoNotFoundError, KeyError):
+        tz = ZoneInfo("Europe/Moscow")
+    return now_utc.astimezone(tz).hour in _FIRST_TASK_NUDGE_HOURS
+
+
+async def check_first_task_nudge():
+    now_utc = datetime.now(_utc.utc)
+    for chat_id, lang, tz_name in get_first_task_nudge_candidates():
+        if not is_nudge_hour(tz_name, now_utc):
+            continue
+        lang = lang if lang in TEXTS else "ru"
+        # Mark first: a send error must not turn into a nudge every 30 minutes.
+        save_user(chat_id, first_task_nudged=1)
+        try:
+            await bot_app.bot.send_message(
+                chat_id=chat_id, text=TEXTS[lang]["first_task_nudge"],
+                reply_markup=try_example_markup(lang),
+            )
+            log_event(chat_id, "first_task_nudge")
+            logger.info(f"[first_task_nudge] sent to {chat_id}")
+        except Exception as e:
+            logger.warning(f"[first_task_nudge] failed for {chat_id}: {e}")
+
+
 # ─── Re-engagement ────────────────────────────────────────────────────────────
 
 _REENGAGEMENT_HOUR = 10      # send at 10:xx in user's local timezone
@@ -1908,6 +1950,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     TEXTS[lang]["lang_set"],
                     reply_markup=main_menu_keyboard(lang, updated_user["calendar_connected"], get_active_task_count(chat_id), chat_id)
                 )
+                await update.message.reply_text(
+                    TEXTS[lang]["try_example_offer"], reply_markup=try_example_markup(lang)
+                )
         except (ZoneInfoNotFoundError, KeyError):
             await update.message.reply_text(TEXTS[lang]["timezone_invalid"], parse_mode="Markdown")
         return
@@ -2591,6 +2636,9 @@ async def _cb_tz(query, context, data: str, chat_id: int, lang: str):
                 TEXTS[lang]["lang_set"],
                 reply_markup=main_menu_keyboard(lang, updated_user["calendar_connected"], get_active_task_count(chat_id), chat_id)
             )
+            await query.message.reply_text(
+                TEXTS[lang]["try_example_offer"], reply_markup=try_example_markup(lang)
+            )
 
 
 async def _cb_ics(query, context, data: str, chat_id: int, lang: str, user):
@@ -3101,6 +3149,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await _cb_announce(query, context, data, chat_id)
     if data in ("connect_calendar", "disconnect_calendar", "skip_calendar"):
         return await _cb_calendar_connect(query, context, data, chat_id, lang, user)
+    if data == "try_example":
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        log_event(chat_id, "try_example")
+        example = TEXTS[lang]["first_task_example"]
+        await query.message.reply_text(TEXTS[lang]["try_example_echo"].format(text=example))
+        await process_and_show_from_callback(query, context, example, chat_id, lang)
+        return
     if data == "reengage_off":
         save_user(chat_id, reengagement_off=1)
         try:
@@ -5052,6 +5110,7 @@ async def main():
     scheduler.add_job(_safe_job, "interval", minutes=1,  args=[send_weekly_digest,   "weekly_digest"])
     scheduler.add_job(_safe_job, "interval", minutes=15, args=[sync_calendar_events, "sync_calendar"])
     scheduler.add_job(_safe_job, "interval", minutes=30, args=[check_reengagement,   "reengagement"])
+    scheduler.add_job(_safe_job, "interval", minutes=30, args=[check_first_task_nudge, "first_task_nudge"])
     scheduler.add_job(monitor_system, "interval", minutes=10)
     scheduler.start()
     await start_web_server()

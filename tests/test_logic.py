@@ -14,6 +14,7 @@ from bot import (
     parse_start_source,
     stats_period_start,
     pct,
+    is_nudge_hour,
     _task_matches_goal,
     is_goal_rename_intent,
     format_date,
@@ -268,3 +269,18 @@ class TestPct:
 
     def test_zero_whole(self):
         assert pct(0, 0) == "0"
+
+
+class TestIsNudgeHour:
+    UTC = ZoneInfo("UTC")
+
+    def test_daytime_in_user_tz(self):
+        # 08:00 UTC = 10:00 in Kyiv (winter, UTC+2)
+        assert is_nudge_hour("Europe/Kyiv", datetime(2026, 12, 3, 8, 0, tzinfo=self.UTC)) is True
+
+    def test_night_in_user_tz(self):
+        # 22:00 UTC = 00:00 in Kyiv
+        assert is_nudge_hour("Europe/Kyiv", datetime(2026, 12, 3, 22, 0, tzinfo=self.UTC)) is False
+
+    def test_bad_timezone_falls_back(self):
+        assert is_nudge_hour("Not/AZone", datetime(2026, 12, 3, 9, 0, tzinfo=self.UTC)) is True

@@ -105,3 +105,30 @@ def test_activity_backfilled_from_old_events(tmp_path, monkeypatch):
     db.init_db()
     # 23:30 UTC is already the next day in Kyiv
     assert db.active_users_by_period("2026-11-01", monthly=False) == {"2026-11-21": 1}
+
+
+def _registered_hours_ago(chat_id, hours, onboarded=1):
+    db.save_user(chat_id, lang="ru", onboarded=onboarded)
+    _sql(f"UPDATE users SET registered_at = datetime('now', '-{hours} hours') WHERE chat_id = ?", chat_id)
+
+
+def _candidate_ids():
+    return sorted(r[0] for r in db.get_first_task_nudge_candidates())
+
+
+def test_nudge_targets_day_old_users_without_tasks(tmp_db):
+    _registered_hours_ago(1, 24)            # candidate
+    _registered_hours_ago(2, 5)             # too fresh
+    _registered_hours_ago(3, 24 * 5)        # too old — don't wake long-gone users
+    _registered_hours_ago(4, 24, onboarded=0)  # never picked a language
+    _registered_hours_ago(5, 24)
+    db.save_task_to_db(5, {"title": "x", "quadrant": "Q1"})  # already has a task
+    _registered_hours_ago(6, 24)
+    db.save_user(6, reengagement_off=1)     # opted out of nudges
+    assert _candidate_ids() == [1]
+
+
+def test_nudge_sent_only_once(tmp_db):
+    _registered_hours_ago(1, 24)
+    db.save_user(1, first_task_nudged=1)
+    assert _candidate_ids() == []
