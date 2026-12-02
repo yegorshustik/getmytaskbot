@@ -1,5 +1,5 @@
 SERVER=ubuntu@92.5.42.221
-SSH_KEY=~/Downloads/ssh-key-2026-04-22.key
+SSH_KEY=~/.ssh/id_ed25519
 APP_DIR=/home/ubuntu/getmytaskbot
 
 test:
