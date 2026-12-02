@@ -26,7 +26,8 @@
 
 ```bash
 make test     # проверить тесты
-make deploy   # задеплоить на сервер
+make deploy   # запушить в main → GitHub Actions прогонит тесты и задеплоит
+make deploy-manual  # запасной вариант: деплой напрямую с Mac по SSH
 make logs     # смотреть логи
 make status   # статус сервиса
 ```

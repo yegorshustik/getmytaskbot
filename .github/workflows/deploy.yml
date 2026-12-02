@@ -1,0 +1,42 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  # Manual re-deploy of main without a code change.
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'   # same as the server (Ubuntu 22.04)
+      - run: pip install pytest pytest-asyncio
+      - run: python -m pytest tests -q
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    # One deploy at a time; a running deploy is never cancelled mid-way,
+    # so the server can't be left half-updated.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Pull and restart on the server
+        uses: appleboy/ssh-action@v1
+        with:
+          host: 92.5.42.221
+          username: ubuntu
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -e
+            cd /home/ubuntu/getmytaskbot
+            git pull --ff-only
+            sudo systemctl restart taskbot
+            sleep 5
+            systemctl is-active taskbot
+            git log --oneline -1

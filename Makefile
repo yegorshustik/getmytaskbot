@@ -9,7 +9,13 @@ hooks:
 	git config core.hooksPath .githooks
 	@echo "✅ Pre-commit hook активирован"
 
+# Push to main → GitHub Actions runs the tests and deploys (.github/workflows/deploy.yml).
 deploy:
+	git push
+	@echo "🚀 Запушено. GitHub Actions прогонит тесты и задеплоит: gh run watch"
+
+# Fallback: deploy straight from this Mac, bypassing GitHub Actions.
+deploy-manual:
 	git push
 	ssh -i $(SSH_KEY) $(SERVER) "cd $(APP_DIR) && git pull && sudo systemctl restart taskbot"
 	@echo "✅ Задеплоено!"

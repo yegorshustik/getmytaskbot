@@ -204,8 +204,11 @@ def tmp_db(tmp_path, monkeypatch):
 
 ## Деплой
 
+Деплой автоматический: каждый push в `main` запускает GitHub Actions (`.github/workflows/deploy.yml`) — сначала тесты, при зелёных тестах SSH на сервер → `git pull --ff-only` → `systemctl restart taskbot`. Ключ для деплоя — отдельный (`getmytaskbot-github-deploy`), хранится только в секрете репозитория `DEPLOY_SSH_KEY`. Повторный деплой без изменений кода — `workflow_dispatch` в разделе Actions.
+
 ```bash
-make deploy   # git push + git pull на сервере + systemctl restart
+make deploy         # git push → GitHub Actions: тесты + деплой
+make deploy-manual  # запасной вариант: git pull + restart по SSH с Mac (ключ ~/.ssh/id_ed25519)
 make logs     # journalctl -f
 make status   # systemctl status taskbot
 make ssh      # зайти на сервер
@@ -213,7 +216,8 @@ make ssh      # зайти на сервер
 
 **Сервер:** `ubuntu@92.5.42.221` (Oracle Cloud, Always Free)  
 **Сервис:** `taskbot` (systemd)  
-**Python:** 3.11+
+**Python:** 3.10 (Ubuntu 22.04)  
+**Доступ по SSH:** ключ Mac `~/.ssh/id_ed25519` и деплой-ключ GitHub. Исходный ключ Oracle `ssh-key-2026-04-22.key` утерян.
 
 ---
 
