@@ -132,3 +132,19 @@ def test_nudge_sent_only_once(tmp_db):
     _registered_hours_ago(1, 24)
     db.save_user(1, first_task_nudged=1)
     assert _candidate_ids() == []
+
+
+def test_calendar_imports_are_not_counted_as_own_tasks(tmp_db):
+    """Events pulled in from Google Calendar (no quadrant) are not bot tasks."""
+    db.save_user(1)
+    db.save_user(2)
+    db.save_task_to_db(1, {"title": "own", "quadrant": "Q2"})
+    db.save_task_to_db(1, {"title": "own synced", "quadrant": "Q1"},
+                       synced_to_calendar=1, google_event_id="g1")
+    _sql("INSERT INTO tasks (chat_id, title, quadrant, quadrant_name, google_event_id, synced_to_calendar) "
+         "VALUES (2, 'meeting', '', '', 'g2', 1)")
+    totals = db.get_usage_totals(ALL_TIME)
+    assert totals["tasks_total"] == 2
+    assert totals["cal_imported"] == 1
+    funnel = db.get_new_user_funnel(ALL_TIME)
+    assert funnel["activated"] == 1  # user 2 only has an imported meeting

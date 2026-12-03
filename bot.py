@@ -3314,9 +3314,10 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Новые за 7 дней: *{s7['new_users']}*\n\n"
         "*Откуда пришли (30 дней)*\n"
         f"{sources}\n\n"
-        "*Задачи*\n"
+        "*Задачи, созданные в боте*\n"
         f"• Сегодня: *{s1['tasks_total']}*\n"
-        f"• За 7 дней: *{s7['tasks_total']}*\n\n"
+        f"• За 7 дней: *{s7['tasks_total']}*\n"
+        f"• Ещё подтянуто из Google Calendar за 7 дней: {s7['cal_imported']}\n\n"
         f"Всего нажали /start: {s30['total_users']} · с Google Calendar: {s30['cal_users']}\n"
         "_Дни по Киеву, без учёта владельца бота_"
     )
@@ -4641,7 +4642,7 @@ async def stats_page(request):
     </div>
     <div class="card c-purple">
       <div class="val">{s['tasks_total']}</div>
-      <div class="lbl">Задач создано</div>
+      <div class="lbl">Задач создано в боте</div>
     </div>
     <div class="card c-pink">
       <div class="val">{s['voice_total']}</div>

@@ -438,11 +438,18 @@ def active_users_by_period(since_day: str, monthly: bool, exclude_id: int = 0) -
     return {r[0]: r[1] for r in rows}
 
 
+# Calendar sync copies the user's Google Calendar events into `tasks` with an
+# empty quadrant. They are meetings, not tasks made in the bot, so the stats
+# leave them out of task counts and activation.
+_IS_CAL_IMPORT = "(COALESCE(quadrant, '') = '' AND google_event_id IS NOT NULL)"
+_OWN_TASK_USERS = f"SELECT DISTINCT chat_id FROM tasks WHERE NOT {_IS_CAL_IMPORT}"
+
+
 def get_new_user_funnel(since_utc: str, exclude_id: int = 0) -> dict[str, int]:
     """Users registered since `since_utc` and how far they got.
 
     new       — pressed /start in the period
-    activated — created at least one task
+    activated — created at least one task in the bot (calendar imports don't count)
     returned  — were active on two or more different days
     """
     conn = sqlite3.connect("users.db")
@@ -450,7 +457,7 @@ def get_new_user_funnel(since_utc: str, exclude_id: int = 0) -> dict[str, int]:
     args = (since_utc, exclude_id)
     new = conn.execute(f"SELECT COUNT(*) {base}", args).fetchone()[0]
     activated = conn.execute(
-        f"SELECT COUNT(*) {base} AND chat_id IN (SELECT DISTINCT chat_id FROM tasks)", args
+        f"SELECT COUNT(*) {base} AND chat_id IN ({_OWN_TASK_USERS})", args
     ).fetchone()[0]
     returned = conn.execute(
         f"SELECT COUNT(*) {base} AND chat_id IN ("
@@ -462,13 +469,18 @@ def get_new_user_funnel(since_utc: str, exclude_id: int = 0) -> dict[str, int]:
 
 
 def get_usage_totals(since_utc: str, exclude_id: int = 0) -> dict[str, int]:
-    """All-time user counts plus task/event counts since `since_utc`."""
+    """All-time user counts plus task/event counts since `since_utc`.
+
+    tasks_total counts tasks made in the bot; cal_imported counts events
+    copied in from Google Calendar.
+    """
     conn = sqlite3.connect("users.db")
     q = lambda sql, *a: conn.execute(sql, a).fetchone()[0]
     totals = {
         "total_users": q("SELECT COUNT(*) FROM users WHERE chat_id != ?", exclude_id),
         "cal_users": q("SELECT COUNT(*) FROM users WHERE calendar_connected=1 AND chat_id != ?", exclude_id),
-        "tasks_total": q("SELECT COUNT(*) FROM tasks WHERE created_at >= ? AND chat_id != ?", since_utc, exclude_id),
+        "tasks_total": q(f"SELECT COUNT(*) FROM tasks WHERE created_at >= ? AND chat_id != ? AND NOT {_IS_CAL_IMPORT}", since_utc, exclude_id),
+        "cal_imported": q(f"SELECT COUNT(*) FROM tasks WHERE created_at >= ? AND chat_id != ? AND {_IS_CAL_IMPORT}", since_utc, exclude_id),
         "voice_total": q("SELECT COUNT(*) FROM events WHERE event_type='voice_task' AND created_at >= ? AND chat_id != ?", since_utc, exclude_id),
         "text_total": q("SELECT COUNT(*) FROM events WHERE event_type='text_task' AND created_at >= ? AND chat_id != ?", since_utc, exclude_id),
         "cal_connects": q("SELECT COUNT(*) FROM events WHERE event_type='calendar_connected' AND created_at >= ? AND chat_id != ?", since_utc, exclude_id),
